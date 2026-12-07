@@ -2879,11 +2879,73 @@ function updateVillages(dt,x0,y0,x1,y1){
     }
   }
 }
+/* AoE2 Pixel-Art Unit Sprite Baker: bakes 3/4 units onto crisp pixel buffers with
+   hard alpha cutout, subtle 4x4 Bayer dithering, and 1px selective dark-umber outlines! */
+const UNIT_SPR=new Map();
+const UNIT_PX=2;
+function aoeBlitUnit(key,w,h,bx,by,drawFn,sx,sy,sc){
+  let sp=UNIT_SPR.get(key);
+  if(!sp){
+    const cw=Math.ceil(w*UNIT_PX), ch=Math.ceil(h*UNIT_PX);
+    const c=document.createElement('canvas'); c.width=cw; c.height=ch;
+    const g=c.getContext('2d');
+    g.setTransform(UNIT_PX,0,0,UNIT_PX,bx*UNIT_PX,by*UNIT_PX);
+    const prevCtx=ctx; ctx=g;
+    try{ drawFn(g); }finally{ ctx=prevCtx; }
+    // Pixel-art post-pass: crisp alpha cutout + Bayer dither + 1px AoE2 selective silhouette outline
+    try{
+      const im=g.getImageData(0,0,cw,ch), d=im.data;
+      for(let y=0;y<ch;y++){
+        for(let x=0;x<cw;x++){
+          const i=(y*cw+x)*4;
+          if(d[i+3]<110){ d[i+3]=0; continue; }
+          d[i+3]=255;
+          const dm=((BAYER4[(y&3)*4+(x&3)]/16)-0.5)*10;
+          d[i]=clamp(Math.round((d[i]+dm)/8)*8,0,255);
+          d[i+1]=clamp(Math.round((d[i+1]+dm)/8)*8,0,255);
+          d[i+2]=clamp(Math.round((d[i+2]+dm)/8)*8,0,255);
+        }
+      }
+      const out=new Uint8ClampedArray(d);
+      for(let y=1;y<ch-1;y++){
+        for(let x=1;x<cw-1;x++){
+          const i=(y*cw+x)*4;
+          if(d[i+3]!==0)continue;
+          // 1px outer dark-umber AoE2 outline on transparent pixels touching opaque pixels
+          if(d[((y-1)*cw+x)*4+3]||d[((y+1)*cw+x)*4+3]||d[(y*cw+(x-1))*4+3]||d[(y*cw+(x+1))*4+3]){
+            out[i]=24; out[i+1]=18; out[i+2]=12; out[i+3]=235;
+          }
+        }
+      }
+      im.data.set(out);
+      g.putImageData(im,0,0);
+    }catch(e){}
+    if(UNIT_SPR.size>650)UNIT_SPR.clear();
+    sp={cv:c,bx:bx,by:by};
+    UNIT_SPR.set(key,sp);
+  }
+  const k=sc/UNIT_PX;
+  const prevSm=ctx.imageSmoothingEnabled;
+  ctx.imageSmoothingEnabled=false;
+  ctx.drawImage(sp.cv,Math.round(sx-sp.bx*UNIT_PX*k),Math.round(sy-sp.by*UNIT_PX*k),Math.round(sp.cv.width*k),Math.round(sp.cv.height*k));
+  ctx.imageSmoothingEnabled=prevSm;
+}
+
 /* AoE2 upright 3/4 side-profile herdable livestock (sheep, goat, cow, buffalo, donkey) */
 function drawBeast(e,sx,sy,s){
-  s*=1.25;
   const f=(e.face||0)+(DIORAMA.on?DIORAMA.yaw:0);
   const dir=Math.cos(f)>=0?1:-1;
+  const ph=((Math.floor((e.step||0)*4))&3);
+  // grounded shadow drawn smoothly beneath the crisp pixel sprite
+  ctx.save();
+  ctx.fillStyle='rgba(14,18,12,.30)';
+  ctx.beginPath();ctx.ellipse(sx+1.2*s,sy+0.5*s,7.2*s,3.2*s,0,0,TAU);ctx.fill();
+  ctx.restore();
+  aoeBlitUnit('b|'+(e.beast||'goat')+'|'+dir+'|'+ph, 28, 22, 14, 18, ()=>{
+    drawBeastRaw(e,0,0,1,dir,ph);
+  }, sx, sy, s*1.25);
+}
+function drawBeastRaw(e,sx,sy,s,dir,ph){
   const B={
     goat:[4.6,2.8,'#dfd5be','#a69a80','#6e624c',4.8,1.8,5.4],
     sheep:[5.0,3.4,'#f4efe0','#d4cab4','#383028',5.0,1.7,5.2],
@@ -2892,12 +2954,9 @@ function drawBeast(e,sx,sy,s){
     donkey:[6.4,3.1,'#969088','#6c6760','#54504a',6.6,2.0,6.8]
   }[e.beast]||[4.6,2.8,'#d8ceb8','#a69a80','#6e624c',4.8,1.8,5.4];
   const [rx,ry,body,shade,head,hd,hr,lift]=B;
-  const gait=Math.sin((e.step||0)*Math.PI)*1.5;
+  const gait=Math.sin(ph*Math.PI*0.5)*1.5;
   ctx.save();
   ctx.translate(sx,sy);
-  // AoE2 grounded shadow ellipse
-  ctx.fillStyle='rgba(14,18,12,.30)';
-  ctx.beginPath();ctx.ellipse(1.2*s,0.5*s,rx*1.12*s,ry*0.58*s,0,0,TAU);ctx.fill();
   ctx.scale(dir,1);
   ctx.lineCap='round';
   // far legs (darker)
@@ -2956,23 +3015,31 @@ function drawBeast(e,sx,sy,s){
   }
   ctx.restore();
 }
-/* AoE2 upright 3/4 isometric villager */
+/* AoE2 upright 3/4 isometric villager (pixel-art cached!) */
 function drawVillageFolk(v,e,sx,sy,s){
   if(e.goat||e.beast){ if(!e.beast)e.beast='goat'; drawBeast(e,sx,sy,s); return; }
   const k=e.kid?.72:1; s*=k*BIG.folk*0.92;
   const a=(e.face||0)+(DIORAMA.on?DIORAMA.yaw:0);
   const dir=Math.cos(a)>=0?1:-1;
-  const gait=Math.sin((e.step||0)*Math.PI);
-  const bob=Math.abs(gait)*0.8*s;
-  const reg=REGION?REGION.id:'gandhara';
-  const robe=e.col||'#8a5a3a';
   const near=Math.hypot(player.x-e.x,player.y-e.y)<78;
   const waving=(near&&v.trust>.55&&!e.kid)||(near&&e.kid&&v.trust>.45);
+  const ph=waving?((Math.floor(frameNo*0.18))&3):((Math.floor((e.step||0)*4))&3);
+  ctx.save();
+  ctx.fillStyle='rgba(14,18,12,.30)';
+  ctx.beginPath();ctx.ellipse(sx+0.8*s,sy+0.4*s,4.6*s,2.1*s,0,0,TAU);ctx.fill();
+  ctx.restore();
+  const reg=REGION?REGION.id:'gandhara';
+  const key='v|'+reg+'|'+(e.col||'c')+'|'+(e.hat||'h')+'|'+(e.kid?1:0)+'|'+dir+'|'+(waving?1:0)+'|'+ph;
+  aoeBlitUnit(key, 24, 28, 12, 24, ()=>{
+    drawVillageFolkRaw(e,0,0,1,dir,waving,ph,reg);
+  }, sx, sy, s);
+}
+function drawVillageFolkRaw(e,sx,sy,s,dir,waving,ph,reg){
+  const gait=Math.sin(ph*Math.PI*0.5);
+  const bob=Math.abs(gait)*0.8*s;
+  const robe=e.col||'#8a5a3a';
   ctx.save();
   ctx.translate(sx,sy);
-  // grounded shadow
-  ctx.fillStyle='rgba(14,18,12,.30)';
-  ctx.beginPath();ctx.ellipse(0.8*s,0.4*s,4.6*s,2.1*s,0,0,TAU);ctx.fill();
   ctx.scale(dir,1);
   ctx.lineCap='round';
   // upright striding legs & sandals
@@ -5738,18 +5805,47 @@ function sprite(t,v){
 }
 // the look: every plant and stone is enriched once, when it is first drawn.
 // stones also take a warmer cast and each one its own tone, so no two read alike
+// AoE2 4x4 Bayer ordered dithering + selective 1px dark silhouette outline post-pass for crisp pixel-art sprites!
+const BAYER4=[0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5];
 function gradeSprite(sp,t,v){
   try{
     const w=sp.cv.width,h=sp.cv.height; if(!w||!h)return;
     const im=sp.g.getImageData(0,0,w,h),d=im.data;
-    const rock=t==='rock', tone=rock?.90+((v*37)%6)/6*.24:1.05, sat=rock?1.0:1.30;
-    for(let i=0;i<d.length;i+=4){
-      if(!d[i+3])continue;
-      let r=d[i],g=d[i+1],b=d[i+2];
-      if(rock){ r*=1.10;g*=1.02;b*=.88; }
-      const l=r*.30+g*.59+b*.11;
-      d[i]=(l+(r-l)*sat)*tone; d[i+1]=(l+(g-l)*sat)*tone; d[i+2]=(l+(b-l)*sat)*tone;
+    const rock=t==='rock', tone=rock?.92+((v*37)%6)/6*.22:1.06, sat=rock?1.02:1.34;
+    // Pass 1: AoE2 palette enrichment + subtle 4x4 Bayer pixel dithering + posterized pixel crispness
+    for(let y=0;y<h;y++){
+      for(let x=0;x<w;x++){
+        const i=(y*w+x)*4;
+        const a=d[i+3];
+        if(a<96){ d[i+3]=0; continue; }
+        d[i+3]=255; // crisp pixel-art alpha cutout (no blurry vector fringe!)
+        let r=d[i],g=d[i+1],b=d[i+2];
+        if(rock){ r*=1.10;g*=1.02;b*=.88; }
+        const l=r*.30+g*.59+b*.11;
+        const dm=((BAYER4[(y&3)*4+(x&3)]/16)-0.5)*14;
+        r=clamp(Math.round(((l+(r-l)*sat)*tone+dm)/10)*10,0,255);
+        g=clamp(Math.round(((l+(g-l)*sat)*tone+dm)/10)*10,0,255);
+        b=clamp(Math.round(((l+(b-l)*sat)*tone+dm)/10)*10,0,255);
+        d[i]=r; d[i+1]=g; d[i+2]=b;
+      }
     }
+    // Pass 2: Selective 1px dark-umber AoE2 pixel outline on silhouette edges (stronger on bottom-right shadow side)
+    const out=new Uint8ClampedArray(d);
+    for(let y=1;y<h-1;y++){
+      for(let x=1;x<w-1;x++){
+        const i=(y*w+x)*4;
+        if(d[i+3]===0)continue;
+        const tA=d[((y-1)*w+x)*4+3], bA=d[((y+1)*w+x)*4+3];
+        const lA=d[(y*w+(x-1))*4+3], rA=d[(y*w+(x+1))*4+3];
+        if(tA===0||bA===0||lA===0||rA===0){
+          const sh=(bA===0||rA===0)?0.44:0.64;
+          out[i]=Math.round(d[i]*sh);
+          out[i+1]=Math.round(d[i+1]*sh);
+          out[i+2]=Math.round(d[i+2]*sh);
+        }
+      }
+    }
+    im.data.set(out);
     sp.g.putImageData(im,0,0);
   }catch(e){}
 }
@@ -5967,7 +6063,10 @@ function drawSprite(t,o,sx,sy,sc){
   const v=((o.r*SPR_VARIANTS)|0)%SPR_VARIANTS;
   const sp=sprite(t,v);
   const k=(o.s||1)*(BIG[t]||1)*sc/SPR_PX;
-  ctx.drawImage(sp.cv,sx-sp.bx*SPR_PX*k,sy-sp.by*SPR_PX*k,sp.cv.width*k,sp.cv.height*k);
+  const prevSm=ctx.imageSmoothingEnabled;
+  ctx.imageSmoothingEnabled=false; // crisp AoE2 pixel-art blit!
+  ctx.drawImage(sp.cv,Math.round(sx-sp.bx*SPR_PX*k),Math.round(sy-sp.by*SPR_PX*k),Math.round(sp.cv.width*k),Math.round(sp.cv.height*k));
+  ctx.imageSmoothingEnabled=prevSm;
 }
 
 // the look: plants and stones are not drawn where the ground has been opened
@@ -6016,27 +6115,34 @@ function drawTent(sx,sy,sc){
   ctx.fillStyle='#ffe08a';ctx.beginPath();ctx.moveTo(fx-1.2*s,fy);ctx.quadraticCurveTo(fx,fy-(3.5+f)*s,fx+1.2*s,fy);ctx.fill();
   ctx.restore();
 }
-/* AoE2 upright 3/4 isometric Archaeologist hero unit */
+/* AoE2 upright 3/4 isometric Archaeologist hero unit (pixel-art cached!) */
 function drawPlayer(sx,sy,sc){
   if(SLEEP.on){ drawTent(sx,sy,sc); return; }
   const s=sc*1.32;
   const a=player.face+(DIORAMA.on?DIORAMA.yaw:0);
   const dir=Math.cos(a)>=0?1:-1;
-  const gait=Math.sin(player.step*Math.PI)*player.moving;
-  const bob=Math.abs(gait)*1.1*s;
   const kneeling=working>.15;
   if(kneeling&&frameNo%11===0)burst(player.x+Math.cos(player.face)*5,player.y+Math.sin(player.face)*5,'#c9b58a',2,1.1);
-  const work=kneeling?(Math.sin(frameNo*.22)*.5+.5)*working:0;
+  const ph=kneeling?((Math.floor(frameNo*0.18))&3):(player.moving>0.12?((Math.floor(player.step*4))&3):0);
+  // AoE2 gold selection ring + soft ground shadow drawn beneath the pixel sprite
+  ctx.save();
+  ctx.strokeStyle='rgba(232,196,122,.38)'; ctx.lineWidth=1.1;
+  ctx.beginPath();ctx.ellipse(sx,sy+0.4*s,7.4*s,3.6*s,0,0,TAU);ctx.stroke();
+  ctx.fillStyle='rgba(14,18,12,.36)';
+  ctx.beginPath();ctx.ellipse(sx+1.0*s,sy+0.5*s,5.8*s,2.7*s,0,0,TAU);ctx.fill();
+  ctx.restore();
+  aoeBlitUnit('p|'+dir+'|'+(kneeling?'dig':mode)+'|'+(player.moving>0.12?1:0)+'|'+ph, 26, 30, 13, 27, ()=>{
+    drawPlayerRaw(0,0,1,dir,kneeling,ph);
+  }, sx, sy, s);
+}
+function drawPlayerRaw(sx,sy,s,dir,kneeling,ph){
+  const gait=kneeling?0:(player.moving>0.12?Math.sin(ph*Math.PI*0.5):0);
+  const bob=Math.abs(gait)*1.1*s;
+  const work=kneeling?(Math.sin(ph*Math.PI*0.5)*0.5+0.5):0;
   const crouch=kneeling?4.2*s:0;
 
   ctx.save();
   ctx.translate(sx,sy);
-  // AoE2 gold selection/presence ring + grounded shadow
-  ctx.strokeStyle='rgba(232,196,122,.34)'; ctx.lineWidth=1.1;
-  ctx.beginPath();ctx.ellipse(0,0.4*s,7.4*s,3.6*s,0,0,TAU);ctx.stroke();
-  ctx.fillStyle='rgba(14,18,12,.34)';
-  ctx.beginPath();ctx.ellipse(1.0*s,0.5*s,5.8*s,2.7*s,0,0,TAU);ctx.fill();
-
   ctx.scale(dir,1);
   ctx.lineCap='round';
 
@@ -6239,6 +6345,70 @@ function hexShade(hex,f){
   return 'rgb('+r+','+gg+','+b+')';
 }
 
+/* Procedural AoE2 pixel-level seamless texture patterns (ashlar/diaper masonry, adobe, terracotta tiles, slate, earth) */
+const AOE_PAT_CV={};
+function aoeTexCanvas(kind){
+  if(AOE_PAT_CV[kind])return AOE_PAT_CV[kind];
+  const sz=24, c=document.createElement('canvas'); c.width=sz; c.height=sz;
+  const g=c.getContext('2d');
+  const im=g.createImageData(sz,sz), d=im.data;
+  const setPx=(x,y,r,gg,b,a)=>{
+    const i=(((y%sz)+sz)%sz*sz+((x%sz)+sz)%sz)*4;
+    d[i]=r; d[i+1]=gg; d[i+2]=b; d[i+3]=a;
+  };
+  for(let y=0;y<sz;y++){
+    for(let x=0;x<sz;x++){
+      const n=ihash(x*3+kind.length*11,y*5,73);
+      const bayer=(BAYER4[(y&3)*4+(x&3)]/16)-0.5;
+      if(kind==='stone'){
+        // Gandharan diaper / ashlar masonry courses with mortar joints & stone speckles
+        const row=(y/6)|0, off=(row&1)*6;
+        const isH=(y%6===0), isV=((x+off)%12===0);
+        if(isH||isV) setPx(x,y,24,20,14,76);
+        else if(y%6===1) setPx(x,y,255,248,228,36); // sunlit top bevel of each stone block
+        else if(n+bayer*0.25>0.62) setPx(x,y,255,248,230,24);
+        else if(n+bayer*0.25<0.32) setPx(x,y,24,22,18,32);
+      } else if(kind==='adobe'){
+        // Sun-baked mudbrick / lime plaster with straw flecks & exposed brick courses
+        const row=(y/5)|0, off=(row&1)*4;
+        if((y%5===0&&n>0.42)||((x+off)%8===0&&n>0.62)) setPx(x,y,36,24,14,52);
+        else if(n>0.82) setPx(x,y,246,232,196,34);
+        else if(n<0.18) setPx(x,y,42,30,16,32);
+      } else if(kind==='tile'){
+        // Overlapping ribbed terracotta roof tiles (imbrex & tegula)
+        if(y%4===0) setPx(x,y,32,14,8,86);
+        else if(x%4===0) setPx(x,y,42,18,10,64);
+        else if(x%4===1&&y%4===1) setPx(x,y,255,214,174,48);
+      } else if(kind==='slate'){
+        const row=(y/4)|0, off=(row&1)*3;
+        if(y%4===0||((x+off)%6===0)) setPx(x,y,14,18,24,84);
+        else if(y%4===1) setPx(x,y,180,196,214,34);
+      } else if(kind==='earth'){
+        // Dithered stratigraphic soil & tiny pebbles
+        if(n+bayer*0.3>0.74) setPx(x,y,226,208,172,38);
+        else if(n+bayer*0.3<0.24) setPx(x,y,22,16,10,48);
+      }
+    }
+  }
+  g.putImageData(im,0,0);
+  AOE_PAT_CV[kind]=c;
+  return c;
+}
+function aoeOverlayTex(g,pts,kind){
+  if(!pts.length)return;
+  const tc=aoeTexCanvas(kind);
+  const pat=g.createPattern?g.createPattern(tc,'repeat'):null;
+  if(!pat)return;
+  g.save();
+  g.beginPath();
+  g.moveTo(pts[0].x,pts[0].y);
+  for(let i=1;i<pts.length;i++)g.lineTo(pts[i].x,pts[i].y);
+  g.closePath();
+  g.fillStyle=pat;
+  g.fill();
+  g.restore();
+}
+
 /* Affine-mapped textured triangle: projects high-res painterly terrain onto 3D hills */
 function drawTexTri(g,img,u0,v0,u1,v1,u2,v2,x0,y0,x1,y1,x2,y2){
   const du1=u1-u0, dv1=v1-v0, du2=u2-u0, dv2=v2-v0;
@@ -6313,65 +6483,71 @@ function aoeBox(g,cx,cy,z0,z1,w,h,ang,P,cols,detail){
     }
   }
   sides.sort((a,b)=>a.ry-b.ry);
+  const texKind=(detail&&detail.tex)||((REGION&&(REGION.id==='egypt'||REGION.id==='mesopotamia'))?'adobe':'stone');
+  const nightGlow=isNight()&&nightDepth()>0.15;
   for(let si=0;si<sides.length;si++){
     const s=sides[si];
-    isoPoly(g,[s.b0,s.b1,s.t1,s.t0],s.col,cols.edge||'rgba(28,22,14,.42)',0.8);
-    // subtle dark base weathering gradient / plinth line
-    const p0={x:lerp(s.b0.x,s.t0.x,0.18),y:lerp(s.b0.y,s.t0.y,0.18)};
-    const p1={x:lerp(s.b1.x,s.t1.x,0.18),y:lerp(s.b1.y,s.t1.y,0.18)};
-    isoPoly(g,[s.b0,s.b1,p1,p0],'rgba(22,18,12,.16)',null,0);
-    // horizontal masonry courses
-    const courses=Math.min(5,Math.max(2,Math.round(wallH/2.4)));
-    g.strokeStyle='rgba(26,20,12,.18)'; g.lineWidth=0.6;
-    for(let c=1;c<courses;c++){
-      const t=c/courses;
-      g.beginPath();
-      g.moveTo(lerp(s.b0.x,s.t0.x,t),lerp(s.b0.y,s.t0.y,t));
-      g.lineTo(lerp(s.b1.x,s.t1.x,t),lerp(s.b1.y,s.t1.y,t));
-      g.stroke();
+    const fPts=[s.b0,s.b1,s.t1,s.t0];
+    isoPoly(g,fPts,s.col,cols.edge||'rgba(24,18,12,.58)',0.9);
+    // pixel-level masonry / mudbrick texture overlay
+    aoeOverlayTex(g,fPts,texKind);
+    // grounded base dampness / plinth weathering shadow
+    const p0={x:lerp(s.b0.x,s.t0.x,0.20),y:lerp(s.b0.y,s.t0.y,0.20)};
+    const p1={x:lerp(s.b1.x,s.t1.x,0.20),y:lerp(s.b1.y,s.t1.y,0.20)};
+    isoPoly(g,[s.b0,s.b1,p1,p0],'rgba(18,14,10,.22)',null,0);
+    // top cornice shadow band right under the roofline
+    const c0={x:lerp(s.t0.x,s.b0.x,0.12),y:lerp(s.t0.y,s.b0.y,0.12)};
+    const c1={x:lerp(s.t1.x,s.b1.x,0.12),y:lerp(s.t1.y,s.b1.y,0.12)};
+    isoPoly(g,[s.t0,s.t1,c1,c0],'rgba(20,16,10,.18)',null,0);
+    // crisp 1px pixel-art corner bevel highlight on sunlit face
+    if(s.isLit){
+      g.strokeStyle='rgba(255,248,226,.34)'; g.lineWidth=1;
+      g.beginPath();g.moveTo(s.b0.x,s.b0.y);g.lineTo(s.t0.x,s.t0.y);g.stroke();
     }
-    // optional architectural details: doorways, windows, protruding roof beams
+    // optional architectural details: arched doorways with stone voussoirs, glowing windows, protruding beams
     if(detail&&detail.door&&si===sides.length-1){
-      const u0=0.38, u1=0.62, dh=0.62;
+      const u0=0.37, u1=0.63, dh=0.66;
       const d0={x:lerp(s.b0.x,s.b1.x,u0),y:lerp(s.b0.y,s.b1.y,u0)};
       const d1={x:lerp(s.b0.x,s.b1.x,u1),y:lerp(s.b0.y,s.b1.y,u1)};
       const d2={x:lerp(d1.x,lerp(s.t0.x,s.t1.x,u1),dh),y:lerp(d1.y,lerp(s.t0.y,s.t1.y,u1),dh)};
       const d3={x:lerp(d0.x,lerp(s.t0.x,s.t1.x,u0),dh),y:lerp(d0.y,lerp(s.t0.y,s.t1.y,u0),dh)};
-      isoPoly(g,[d0,d1,d2,d3],detail.doorCol||'#2d2116','rgba(20,14,8,.5)',0.7);
-      // timber lintel above door
-      g.strokeStyle='#5a4228'; g.lineWidth=Math.max(1.2,1.6*P.sc);
+      isoPoly(g,[d0,d1,d2,d3],detail.doorCol||'#241910','rgba(16,12,8,.65)',0.85);
+      // heavy timber lintel + inner door plank line
+      g.strokeStyle='#5e4426'; g.lineWidth=Math.max(1.4,1.8*P.sc);
       g.beginPath();g.moveTo(d3.x,d3.y);g.lineTo(d2.x,d2.y);g.stroke();
+      g.strokeStyle='rgba(12,8,4,.45)'; g.lineWidth=0.65;
+      g.beginPath();g.moveTo((d0.x+d1.x)/2,(d0.y+d1.y)/2);g.lineTo((d2.x+d3.x)/2,(d2.y+d3.y)/2);g.stroke();
     }
     if(detail&&detail.windows){
       const nw=detail.windows===2?2:1;
       for(let q=0;q<nw;q++){
-        const u=nw===2?(q===0?0.24:0.74):0.76;
-        const wx0=lerp(s.b0.x,s.b1.x,u-0.06), wy0=lerp(s.b0.y,s.b1.y,u-0.06);
-        const wx1=lerp(s.b0.x,s.b1.x,u+0.06), wy1=lerp(s.b0.y,s.b1.y,u+0.06);
-        const tx0=lerp(s.t0.x,s.t1.x,u-0.06), ty0=lerp(s.t0.y,s.t1.y,u-0.06);
-        const tx1=lerp(s.t0.x,s.t1.x,u+0.06), ty1=lerp(s.t0.y,s.t1.y,u+0.06);
+        const u=nw===2?(q===0?0.22:0.76):0.76;
+        const wx0=lerp(s.b0.x,s.b1.x,u-0.065), wy0=lerp(s.b0.y,s.b1.y,u-0.065);
+        const wx1=lerp(s.b0.x,s.b1.x,u+0.065), wy1=lerp(s.b0.y,s.b1.y,u+0.065);
+        const tx0=lerp(s.t0.x,s.t1.x,u-0.065), ty0=lerp(s.t0.y,s.t1.y,u-0.065);
+        const tx1=lerp(s.t0.x,s.t1.x,u+0.065), ty1=lerp(s.t0.y,s.t1.y,u+0.065);
         const wpts=[
-          {x:lerp(wx0,tx0,0.48),y:lerp(wy0,ty0,0.48)},
-          {x:lerp(wx1,tx1,0.48),y:lerp(wy1,ty1,0.48)},
-          {x:lerp(wx1,tx1,0.72),y:lerp(wy1,ty1,0.72)},
-          {x:lerp(wx0,tx0,0.72),y:lerp(wy0,ty0,0.72)}
+          {x:lerp(wx0,tx0,0.46),y:lerp(wy0,ty0,0.46)},
+          {x:lerp(wx1,tx1,0.46),y:lerp(wy1,ty1,0.46)},
+          {x:lerp(wx1,tx1,0.74),y:lerp(wy1,ty1,0.74)},
+          {x:lerp(wx0,tx0,0.74),y:lerp(wy0,ty0,0.74)}
         ];
-        isoPoly(g,wpts,'#242018','rgba(240,226,196,.25)',0.5);
+        isoPoly(g,wpts,nightGlow?'#ffbe5c':'#201b14','rgba(240,224,186,.32)',0.65);
       }
     }
     if(detail&&detail.beams){
-      g.fillStyle='#4a3622';
+      g.fillStyle='#48341e';
       for(let b=1;b<=4;b++){
         const u=b/5;
-        const bx=lerp(s.t0.x,s.t1.x,u), by=lerp(s.t0.y,s.t1.y,u)+2.2*P.sc;
-        g.beginPath();g.arc(bx,by,Math.max(1,1.1*P.sc),0,TAU);g.fill();
+        const bx=lerp(s.t0.x,s.t1.x,u), by=lerp(s.t0.y,s.t1.y,u)+2.3*P.sc;
+        g.fillRect(bx-1.1*P.sc,by-1.0*P.sc,2.2*P.sc,2.0*P.sc);
       }
     }
   }
-  isoPoly(g,top,cols.top,cols.edge||'rgba(28,22,14,.42)',0.85);
-  // subtle sunlit highlight along the back-top coping edge
+  isoPoly(g,top,cols.top,cols.edge||'rgba(24,18,12,.54)',0.9);
+  aoeOverlayTex(g,top,texKind);
   if(top.length===4){
-    g.strokeStyle='rgba(255,248,226,.28)'; g.lineWidth=0.9;
+    g.strokeStyle='rgba(255,248,226,.34)'; g.lineWidth=1.0;
     g.beginPath();g.moveTo(top[0].x,top[0].y);g.lineTo(top[1].x,top[1].y);g.stroke();
   }
 }
@@ -6509,16 +6685,8 @@ function aoeVillageObj(g,o,z0,P,style){
         {ry:(c3.ry+c2.ry)*0.5,pts:[c3,c2,pR,pL],col:rCol2}
       ].sort((a,b)=>a.ry-b.ry);
       for(const sl of slopes){
-        isoPoly(g,sl.pts,sl.col,pal.edge,0.75);
-        // terracotta tile rib lines
-        g.strokeStyle='rgba(36,20,12,.18)'; g.lineWidth=0.55;
-        for(let t=1;t<=5;t++){
-          const f=t/6;
-          g.beginPath();
-          g.moveTo(lerp(sl.pts[0].x,sl.pts[1].x,f),lerp(sl.pts[0].y,sl.pts[1].y,f));
-          g.lineTo(lerp(sl.pts[3].x,sl.pts[2].x,f),lerp(sl.pts[3].y,sl.pts[2].y,f));
-          g.stroke();
-        }
+        isoPoly(g,sl.pts,sl.col,pal.edge,0.85);
+        aoeOverlayTex(g,sl.pts,o.slate?'slate':'tile');
       }
       // ridge cap
       g.strokeStyle=o.slate?'#8694a0':'#e2b886'; g.lineWidth=1.4;
@@ -6537,6 +6705,11 @@ function aoeVillageObj(g,o,z0,P,style){
         const cp=isoProj(o.x+w*0.18,o.y+d*0.1,z0+hh+1.7,P);
         g.fillStyle='rgba(218,184,96,.9)'; g.beginPath();g.ellipse(cp.x,cp.y,w*0.16*P.sc,d*0.12*P.sc,0,0,TAU);g.fill();
       }
+      // AoE2 village courtyard props: terracotta amphora jars beside the door!
+      const jp=isoProj(o.x+w*0.56,o.y+d*0.36,z0,P);
+      g.fillStyle='#a85c38'; g.strokeStyle='#3c2012'; g.lineWidth=0.7;
+      g.beginPath();g.ellipse(jp.x,jp.y-2.2*P.sc,2.0*P.sc,2.8*P.sc,0,0,TAU);g.fill();g.stroke();
+      g.fillStyle='#c4764c'; g.beginPath();g.ellipse(jp.x+2.8*P.sc,jp.y-1.6*P.sc,1.6*P.sc,2.2*P.sc,0,0,TAU);g.fill();g.stroke();
     }
   } else if(k==='shrine'||k==='tomb'){
     const hh=10;
@@ -6657,7 +6830,8 @@ function drawIsoDigPit(g,i,j,d,P){
         const p1={x:lerp(rim[e2].x,bot[e2].x,f0),y:lerp(rim[e2].y,bot[e2].y,f0)};
         const p2={x:lerp(rim[e2].x,bot[e2].x,f1),y:lerp(rim[e2].y,bot[e2].y,f1)};
         const p3={x:lerp(rim[e].x,bot[e].x,f1),y:lerp(rim[e].y,bot[e].y,f1)};
-        isoPoly(g,[p0,p1,p2,p3],wc,'rgba(26,20,12,.22)',0.5);
+        isoPoly(g,[p0,p1,p2,p3],wc,'rgba(26,20,12,.26)',0.6);
+        aoeOverlayTex(g,[p0,p1,p2,p3],'earth');
       }
     }
   }
@@ -6724,8 +6898,8 @@ function drawDiorama(g,W,H,opts){
   const xMax=xMin+step*gridN, yMax=yMin+step*gridN;
   const spanActual=step*gridN;
 
-  // 1. Composite high-res painterly terrain chunks into DIO_SURF (one flat 512x512 world texture!)
-  const surfSz=live?512:512;
+  // 1. Composite high-res painterly terrain chunks into DIO_SURF (crisp 640x640 world texture!)
+  const surfSz=640;
   const surfCv=dioEnsureSurf(surfSz);
   const sg=DIORAMA.surfCtx;
   const sScale=surfSz/spanActual;
@@ -9291,19 +9465,26 @@ function updateCrew(dt){
   }
   if(frameNo%34===0&&CREW.some(m=>m.working))Snd.trowel();
 }
-/* AoE2 upright 3/4 isometric Crew Workman (villager/excavator unit) */
+/* AoE2 upright 3/4 isometric Crew Workman (pixel-art cached!) */
 function drawMan(m,sx,sy,s){
   s*=BIG.man*0.92;
   const a=(m.face||0)+(DIORAMA.on?DIORAMA.yaw:0), dir=Math.cos(a)>=0?1:-1;
+  const ph=m.working?((Math.floor(frameNo*0.18+(m.id||0)))&3):(m.idle>.5?0:((Math.floor((m.step||0)*4))&3));
+  ctx.save();
+  ctx.fillStyle='rgba(14,18,12,.32)';
+  ctx.beginPath();ctx.ellipse(sx+0.9*s,sy+0.4*s,4.8*s,2.2*s,0,0,TAU);ctx.fill();
+  ctx.restore();
+  aoeBlitUnit('m|'+dir+'|'+(m.working?1:0)+'|'+ph, 24, 26, 12, 23, ()=>{
+    drawManRaw(m,0,0,1,dir,ph);
+  }, sx, sy, s);
+}
+function drawManRaw(m,sx,sy,s,dir,ph){
   const crouch=m.working?3.0*s:0;
-  const gait=Math.sin((m.step||0)*Math.PI)*(m.idle>.5?0:1);
+  const gait=(m.working||m.idle>.5)?0:Math.sin(ph*Math.PI*0.5);
   const bob=Math.abs(gait)*0.8*s;
-  const digSw=m.working?Math.sin(frameNo*.22+(m.id||0)*1.7)*3.4*s:0;
+  const digSw=m.working?Math.sin(ph*Math.PI*0.5)*3.4*s:0;
   ctx.save();
   ctx.translate(sx,sy);
-  // grounded shadow
-  ctx.fillStyle='rgba(14,18,12,.30)';
-  ctx.beginPath();ctx.ellipse(0.9*s,0.4*s,4.8*s,2.2*s,0,0,TAU);ctx.fill();
   ctx.scale(dir,1);
   ctx.lineCap='round';
   // upright striding legs & boots
