@@ -1,0 +1,9 @@
+# Keep all local source builds, Taxila references, CAD plans, and screenshots local
+*
+!.gitignore
+!.nojekyll
+!README.md
+!index.html
+!Boots on the Ground - Field Manual.pdf
+!Boots on the Ground - Field Manual supplement - the new look.pdf
+!Boots on the Ground - Style Sheet.pdf
